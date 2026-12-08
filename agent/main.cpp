@@ -34,7 +34,7 @@
 #include <vector>
 
 #ifndef MXL_GPU_AGENT_VERSION
-#   define MXL_GPU_AGENT_VERSION "0.1.0"
+#   define MXL_GPU_AGENT_VERSION "0.1.1"
 #endif
 
 namespace
@@ -431,6 +431,9 @@ int main(int argc, char** argv)
         g.ordinal = k;
         CUdevice dev{};
         CU(cuDeviceGet)(&dev, k);
+        // Block on GPU work instead of spinning: one upload thread per copy
+        // otherwise burns a core while PCIe is busy. (Before the context exists.)
+        CU(cuDevicePrimaryCtxSetFlags)(dev, CU_CTX_SCHED_BLOCKING_SYNC);
         if (mxlGpuCudaUuid(k, g.uuid) != MXL_GPU_OK || CU(cuDevicePrimaryCtxRetain)(&g.ctx, dev) != CUDA_SUCCESS)
         {
             continue;

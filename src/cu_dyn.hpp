@@ -21,6 +21,7 @@
     X(cuDeviceGetAttribute)             \
     X(cuDeviceGetUuid_v2)               \
     X(cuDevicePrimaryCtxRetain)         \
+    X(cuDevicePrimaryCtxSetFlags)       \
     X(cuCtxSetCurrent)                  \
     X(cuStreamCreate)                   \
     X(cuStreamSynchronize)              \

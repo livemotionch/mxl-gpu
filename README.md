@@ -68,7 +68,7 @@ Run the agent (all GPUs, every domain below the MXL root):
 
 ```sh
 docker run -d --runtime nvidia --gpus all --user 1000:1000 -v /Volumes/mxl:/Volumes/mxl \
-  ghcr.io/livemotionch/mxl-gpu-agent:0.1.0
+  ghcr.io/livemotionch/mxl-gpu-agent:0.1.1
 ```
 
 Options: `--root DIR` (default `/Volumes/mxl`, `$MXL_GPU_AGENT_ROOT`) or `--domain DIR …`,

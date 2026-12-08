@@ -45,7 +45,7 @@ extern "C"
 
 #define MXL_GPU_VERSION_MAJOR 0
 #define MXL_GPU_VERSION_MINOR 1
-#define MXL_GPU_VERSION_PATCH 0
+#define MXL_GPU_VERSION_PATCH 1
 
 /** The only handle type so far: a CUDA VMM allocation exported as a POSIX fd. */
 #define MXL_GPU_HANDLE_CUDA_VMM_POSIX_FD 1u

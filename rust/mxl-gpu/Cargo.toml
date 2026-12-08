@@ -1,6 +1,6 @@
 [package]
 name = "mxl-gpu"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "GPU copies of MXL flows: Rust bindings to libmxl-gpu (loaded at run time)"
