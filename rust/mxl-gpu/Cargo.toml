@@ -1,0 +1,11 @@
+[package]
+name = "mxl-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GPU copies of MXL flows: Rust bindings to libmxl-gpu (loaded at run time)"
+repository = "https://github.com/livemotionch/mxl-gpu"
+rust-version = "1.75"
+
+[dependencies]
+libloading = "0.8"
