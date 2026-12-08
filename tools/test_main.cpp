@@ -4,7 +4,9 @@
 //
 //   mxl-gpu-test host-writer --domain D --flow ID [--width 1920 --height 1080 --rate 50 --commit-batches 1]
 //   mxl-gpu-test gpu-writer  --domain D --flow ID [--gpu 0] [--host on-demand|always|never]
-//   mxl-gpu-test gpu-reader  --domain D --flow ID [--gpu 0] [--offset 1] [--hold-us 0] [--fallback on]
+//   mxl-gpu-test gpu-reader  --domain D --flow ID [--gpu 0] [--offset 1] [--hold-us 0] [--fallback on] [--verify tag|host]
+//                            --verify host: compare each GPU-copy grain byte for byte with the host grain
+//                            of the same index (for writers whose content is not the test pattern)
 //   mxl-gpu-test host-reader --domain D --flow ID [--offset 1]
 //
 // Grain i is filled with one 32-bit tag derived from i, so a stale, torn or
@@ -356,6 +358,8 @@ namespace
         int offset = static_cast<int>(a.i("offset", 1));
         uint64_t holdNs = a.i("hold-us", 0) * 1000ull;
         bool fallback = a.s("fallback", "on") == "on";
+        bool versusHost = a.s("verify", "tag") == "host";
+        uint64_t hostSame = 0, hostDiff = 0, hostNone = 0;
         mxlGpuReader r = nullptr;
         if (mxlGpuCreateReader(domain.c_str(), flow.c_str(), gpu.uuid, nullptr, &r) != MXL_GPU_OK)
         {
@@ -435,7 +439,40 @@ namespace
                     }
                     CU(cuStreamSynchronize)(gpu.st);
                     s = mxlGpuReaderCheckGrain(r, generation, i);
-                    if (s == MXL_GPU_OK)
+                    if (s == MXL_GPU_OK && versusHost)
+                    {
+                        // Byte for byte against the host grain of the same index.
+                        CU(cuMemcpyDtoHAsync)(host, priv, mem.grainSize, gpu.st);
+                        CU(cuStreamSynchronize)(gpu.st);
+                        mxlGrainInfo hg{};
+                        uint8_t* hp = nullptr;
+                        if (mxlFlowReaderGetGrain(core, i, 2 * period, &hg, &hp) == MXL_STATUS_OK && !(hg.flags & MXL_GRAIN_FLAG_INVALID) &&
+                            hg.grainSize == mem.grainSize)
+                        {
+                            bool same = std::memcmp(host, hp, hg.grainSize) == 0;
+                            mxlGrainInfo again{};
+                            uint8_t* p2 = nullptr;
+                            bool still = mxlFlowReaderGetGrainNonBlocking(core, i, &again, &p2) == MXL_STATUS_OK && again.index == i;
+                            if (still && !same)
+                            {
+                                ++hostDiff;
+                                ++corrupt;
+                                emit("\"ev\":\"DIFFERS\",\"index\":%llu", (unsigned long long)i);
+                            }
+                            else if (still)
+                            {
+                                ++hostSame;
+                            }
+                        }
+                        else
+                        {
+                            ++hostNone;
+                        }
+                        ok = true;
+                        ++devOk;
+                        latEnd.v.push_back(ready > ts + period ? ready - ts - period : 0);
+                    }
+                    else if (s == MXL_GPU_OK)
                     {
                         if (check(i, mem.grainSize))
                         {
@@ -497,10 +534,12 @@ namespace
             {
                 next += 1'000'000'000;
                 emit("\"dev_ok\":%llu,\"fb_ok\":%llu,\"host_invalid\":%llu,\"overrun\":%llu,\"too_late\":%llu,\"missed\":%llu,\"corrupt\":%llu,"
-                     "\"end_p50_ms\":%.3f,\"end_p99_ms\":%.3f,\"generation\":%llu,\"imports\":%llu",
+                     "\"end_p50_ms\":%.3f,\"end_p99_ms\":%.3f,\"generation\":%llu,\"imports\":%llu,\"host_same\":%llu,\"host_diff\":%llu,\"host_none\":%llu",
                     (unsigned long long)devOk, (unsigned long long)fbOk, (unsigned long long)hostInvalid, (unsigned long long)overrun,
                     (unsigned long long)tooLate, (unsigned long long)missed, (unsigned long long)corrupt, latEnd.pct(0.5), latEnd.pct(0.99),
-                    (unsigned long long)generation, (unsigned long long)imports);
+                    (unsigned long long)generation, (unsigned long long)imports, (unsigned long long)hostSame, (unsigned long long)hostDiff,
+                    (unsigned long long)hostNone);
+                hostSame = hostDiff = hostNone = 0;
                 devOk = fbOk = hostInvalid = overrun = tooLate = missed = corrupt = 0;
                 latEnd.v.clear();
             }
