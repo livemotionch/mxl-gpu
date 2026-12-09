@@ -27,6 +27,7 @@ struct mxlGpuReader_t
     int ringFd = -1;
     RingHdr* hdr = nullptr; // mapped once the ring exists (never unmapped before release)
     std::atomic<RingHdr*> hdrSeen{nullptr};
+    std::atomic<int> native{-1}; // -1 not probed yet; probed by the worker (0.3)
     std::vector<std::pair<RingHdr*, int>> retired; // replaced ring mappings, unmapped at release
 
     std::atomic<bool> running{true};
@@ -109,6 +110,12 @@ struct mxlGpuReader_t
             if (++tick % 100 == 0)
             {
                 keepDemand();
+            }
+            if (tick % 10 == 1)
+            {
+                // A native writer holds `native` (protocol §4): its copy is in step
+                // with its host grains. Probed here, never on the caller's thread.
+                native.store(lockFree(dir + "/native", LOCK_EX) ? 0 : 1, std::memory_order_relaxed);
             }
             if (hdr)
             {
@@ -324,6 +331,22 @@ extern "C" mxlGpuStatus mxlGpuReaderGetHead(mxlGpuReader r, uint64_t* head)
         return MXL_GPU_ERR_NOT_READY;
     }
     *head = h->headIndex.load();
+    return MXL_GPU_OK;
+}
+
+extern "C" mxlGpuStatus mxlGpuReaderIsNative(mxlGpuReader r, bool* native)
+{
+    if (!r || !native)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    int n = r->native.load(std::memory_order_relaxed);
+    if (n < 0)
+    {
+        n = lockFree(r->dir + "/native", LOCK_EX) ? 0 : 1;
+        r->native.store(n, std::memory_order_relaxed);
+    }
+    *native = n == 1;
     return MXL_GPU_OK;
 }
 

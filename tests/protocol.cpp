@@ -195,6 +195,11 @@ static void native()
     auto agentCfg = config(mfd, 0);
     mxlGpuWriter agent = nullptr;
     EQ(mxlGpuCreateWriter(d.c_str(), FLOW, &agentCfg, 0, &agent), MXL_GPU_OK);
+    mxlGpuReader r = nullptr;
+    EQ(mxlGpuCreateReader(d.c_str(), FLOW, UUID, nullptr, &r), MXL_GPU_OK);
+    bool isNative = true;
+    EQ(mxlGpuReaderIsNative(r, &isNative), MXL_GPU_OK);
+    CHECK(!isNative); // an agent's copy
     // A native writer waits for the agent to let go (here: after 100 ms).
     std::thread letGo([&] {
         ::usleep(100'000);
@@ -204,6 +209,9 @@ static void native()
     mxlGpuWriter w = nullptr;
     EQ(mxlGpuCreateWriter(d.c_str(), FLOW, &nativeCfg, 2'000'000'000, &w), MXL_GPU_OK);
     letGo.join();
+    ::usleep(250'000); // the reader probes every ~100 ms
+    EQ(mxlGpuReaderIsNative(r, &isNative), MXL_GPU_OK);
+    CHECK(isNative);
     // While it runs, an agent is refused.
     mxlGpuWriter again = nullptr;
     EQ(mxlGpuCreateWriter(d.c_str(), FLOW, &agentCfg, 0, &again), MXL_GPU_ERR_LOCKED);
@@ -211,6 +219,10 @@ static void native()
     mxlGpuWriter second = nullptr;
     EQ(mxlGpuCreateWriter(d.c_str(), FLOW, &nativeCfg, 50'000'000, &second), MXL_GPU_ERR_LOCKED);
     mxlGpuReleaseWriter(w);
+    ::usleep(250'000);
+    EQ(mxlGpuReaderIsNative(r, &isNative), MXL_GPU_OK);
+    CHECK(!isNative);
+    mxlGpuReleaseReader(r);
     ::close(mfd);
     (void)!std::system(("rm -rf " + d).c_str());
 }

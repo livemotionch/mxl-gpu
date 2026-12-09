@@ -128,6 +128,18 @@ extern "C"
      */
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuReaderWantHost(mxlGpuReader reader, bool want);
 
+    /**
+     * Whether the copy is filled by the flow's own writer (0.3; protocol §4, `native`).
+     * A native copy is the writer's output: it is ready no later than the host grain
+     * (a writer that also writes host grains commits the GPU grain first), so a
+     * reader may wait for it as it would for the host grain. A copy filled by an
+     * agent is a cache: it is ready only some time after the host grain, so a
+     * reader with no slack (it reads the grain just committed) should not wait for
+     * it: use it when it is there, else read the host grain. Probed in the
+     * background every ~100 ms; cheap to call per grain.
+     */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuReaderIsNative(mxlGpuReader reader, bool* native);
+
     /** Drops the demand. Imports the caller made stay valid until the caller frees them. */
     MXL_GPU_EXPORT void mxlGpuReleaseReader(mxlGpuReader reader);
 
@@ -226,6 +238,24 @@ extern "C"
 
     /** Imports a reader's memory (consumes memory->fd) into GPU `ordinal`'s primary context. */
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaImport(int ordinal, mxlGpuMemory* memory, uint64_t* devicePtr, mxlGpuCudaMemory* imported);
+
+    /**
+     * Writer-side upload (0.3): a writer that has its frames in RAM (a capture card,
+     * a software source) uploads each grain into its own native copy before it
+     * commits the host grain, so both are ready at the same time and no agent is
+     * in the path. An uploader owns a CUDA stream on GPU `ordinal`; host ranges it
+     * sees are registered (page-locked, read-only where the GPU supports it) once
+     * per address, so the upload is a DMA from the mapping itself (e.g. the flow's
+     * grain in the MXL tmpfs). A range that can't be registered is still copied
+     * (pageable, slower). The primary context blocks on the GPU instead of
+     * spinning when the uploader creates it.
+     */
+    typedef struct mxlGpuCudaUploader_t* mxlGpuCudaUploader;
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaCreateUploader(int ordinal, mxlGpuCudaUploader* uploader);
+    /** Copies `size` bytes from `src` (RAM) to `devicePtr` and waits until they are on the GPU. */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaUpload(mxlGpuCudaUploader uploader, uint64_t devicePtr, void const* src, uint64_t size);
+    /** Unregisters every range and destroys the stream. */
+    MXL_GPU_EXPORT void mxlGpuCudaReleaseUploader(mxlGpuCudaUploader uploader);
 
     /** Unmaps and releases (an allocation or an import). */
     MXL_GPU_EXPORT void mxlGpuCudaFree(mxlGpuCudaMemory memory);

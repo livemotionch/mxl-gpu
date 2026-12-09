@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+Writers upload their own frames; the agent is the fallback. A copy filled by the
+agent is a cache that is always later than the host grain (the upload starts
+after the commit, and queues behind the other copies' uploads), so a reader that
+reads the grain just committed (a mixer at read offset 1) raced it every frame,
+waited, missed and uploaded itself anyway. A writer that uploads before it
+commits has its copy ready at the same time as the host grain.
+
+- **`mxlGpuReaderIsNative`** (Rust `Reader::is_native`): whether the copy is the
+  writer's own (`native` held). Probed on the reader's worker thread, cheap per grain.
+- **Protocol §4 "in step"**: a native writer that also writes host grains
+  publishes the GPU grain no later than the host grain. **§5.5**: readers without
+  slack don't wait for an agent's copy.
+- **Writer-side upload**: `mxlGpuCudaCreateUploader` / `mxlGpuCudaUpload` /
+  `mxlGpuCudaReleaseUploader` — a stream per writer, host ranges registered once
+  (read-only where supported), synchronous copy. For capture writers.
+- The CUDA helpers make the primary context block on the GPU instead of spinning
+  when they create it (as the agent does since 0.1.1).
+- `mxl-gpu-test host-writer --gpu-upload ORDINAL [--slots N]`: a native writer
+  that uploads each chunk as it is written and commits the GPU grain first; logs
+  `upload_ms` per frame.
+- Additions only: 0.2 readers and writers keep working with 0.3.
+
 ## 0.2.0
 
 For sources that exist only on the GPU (a decoder writing its frames into its GPU

@@ -3,6 +3,8 @@
 // for soak and latency tests (tests/soak.py, tests/latency.py).
 //
 //   mxl-gpu-test host-writer --domain D --flow ID [--width 1920 --height 1080 --rate 50 --commit-batches 1]
+//                            [--gpu-upload ORDINAL --slots 8]: also a native GPU writer that uploads each
+//                            chunk as it is written and commits the GPU grain before the host grain (0.3)
 //   mxl-gpu-test gpu-writer  --domain D --flow ID [--gpu 0] [--host on-demand|always|never] [--slots 8]
 //   mxl-gpu-test gpu-reader  --domain D --flow ID [--gpu 0] [--offset 1] [--hold-us 0] [--fallback on] [--verify tag|host] [--slots N]
 //                            --verify host: compare each GPU-copy grain byte for byte with the host grain
@@ -66,6 +68,7 @@ namespace
             return it == kv.end() ? d : it->second;
         }
         long i(std::string const& k, long d) const { return kv.count(k) ? std::stol(kv.at(k)) : d; }
+        bool has(std::string const& k) const { return kv.count(k) > 0; }
     };
 
     uint32_t tagOf(uint64_t i)
@@ -194,12 +197,50 @@ namespace
         int batches = static_cast<int>(std::clamp<long>(a.i("commit-batches", 1), 1, CHUNKS));
         uint64_t i = mxlGetCurrentIndex(&rate) + 1, written = 0;
         uint64_t next = mxlgpu::taiNow() + 1'000'000'000;
+        // --gpu-upload: upload in the writer (native copy, in step with the host grain).
+        mxlGpuWriter gw = nullptr;
+        mxlGpuCudaUploader up = nullptr;
+        mxlGpuCudaMemory mem = nullptr;
+        uint64_t base = 0, upNs = 0, upMax = 0;
+        if (a.has("gpu-upload"))
+        {
+            int ord = static_cast<int>(a.i("gpu-upload", 0));
+            uint32_t slots = static_cast<uint32_t>(a.i("slots", 8));
+            mxlGrainInfo probe{};
+            uint8_t* pp = nullptr;
+            uint64_t gsz = 0;
+            if (mxlFlowWriterOpenGrain(w, i - 1, &probe, &pp) == MXL_STATUS_OK)
+            {
+                gsz = probe.grainSize;
+                mxlFlowWriterCancelGrain(w);
+            }
+            mxlGpuWriterConfig gcfg{};
+            if (gsz == 0 || mxlGpuCudaAllocate(ord, gsz, slots, &gcfg, &base, &mem) != MXL_GPU_OK ||
+                mxlGpuCudaCreateUploader(ord, &up) != MXL_GPU_OK)
+            {
+                emit("\"ev\":\"fatal\",\"what\":\"gpu-upload setup\"");
+                return 75;
+            }
+            gcfg.flags = MXL_GPU_WRITER_NATIVE;
+            mxlGpuStatus s = mxlGpuCreateWriter(a.s("domain").c_str(), a.s("flow").c_str(), &gcfg, 5'000'000'000ull, &gw);
+            ::close(gcfg.fd);
+            if (s != MXL_GPU_OK)
+            {
+                emit("\"ev\":\"fatal\",\"what\":\"mxlGpuCreateWriter\",\"status\":\"%s\"", mxlGpuStatusName(s));
+                return 75;
+            }
+        }
         while (!g_stop)
         {
             uint64_t t0 = mxlIndexToTimestamp(&rate, i), t1 = mxlIndexToTimestamp(&rate, i + 1);
             mxlSleepUntil(t0);
             mxlGrainInfo gi{};
             uint8_t* p = nullptr;
+            uint64_t slotOff = 0;
+            if (gw)
+            {
+                mxlGpuWriterBeginGrain(gw, i, &slotOff);
+            }
             if (mxlFlowWriterOpenGrain(w, i, &gi, &p) == MXL_STATUS_OK)
             {
                 uint32_t total = gi.totalSlices;
@@ -212,6 +253,19 @@ namespace
                     mxlSleepUntil(t0 + (t1 - t0) * (k + 1) / CHUNKS);
                     bool last = k == CHUNKS - 1;
                     std::fill(words + from * slice / 4, words + (last ? gi.grainSize : to * slice) / 4, tagOf(i));
+                    if (gw)
+                    {
+                        uint64_t lo = from * slice, hi = last ? gi.grainSize : to * slice;
+                        uint64_t u0 = mxlgpu::taiNow();
+                        mxlGpuCudaUpload(up, base + slotOff + lo, p + lo, hi - lo);
+                        uint64_t d = mxlgpu::taiNow() - u0;
+                        upNs += d;
+                        upMax = std::max(upMax, d);
+                        if (last)
+                        {
+                            mxlGpuWriterCommitGrain(gw, i); // before the host grain: in step
+                        }
+                    }
                     if (last || (batches > 1 && (k + 1) % (CHUNKS / batches) == 0))
                     {
                         gi.validSlices = static_cast<uint16_t>(last ? total : to);
@@ -229,9 +283,21 @@ namespace
             if (mxlgpu::taiNow() >= next)
             {
                 next += 1'000'000'000;
-                emit("\"written\":%llu", (unsigned long long)written);
+                emit("\"written\":%llu,\"upload_ms\":%.3f,\"upload_chunk_max_ms\":%.3f", (unsigned long long)written,
+                    written ? upNs / 1e6 / written : 0.0, upMax / 1e6);
                 written = 0;
+                upNs = upMax = 0;
             }
+            if (gw)
+            {
+                mxlGpuWriterHeartbeat(gw);
+            }
+        }
+        if (gw)
+        {
+            mxlGpuReleaseWriter(gw);
+            mxlGpuCudaReleaseUploader(up);
+            mxlGpuCudaFree(mem);
         }
         mxlReleaseFlowWriter(inst, w);
         mxlDestroyInstance(inst);

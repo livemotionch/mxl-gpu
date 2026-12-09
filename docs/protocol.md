@@ -1,4 +1,4 @@
-# mxl-gpu protocol, version 1 (library 0.2)
+# mxl-gpu protocol, version 1 (library 0.3)
 
 Everything a second implementation needs. libmxl-gpu is the reference.
 
@@ -95,6 +95,14 @@ The allocation lives on in readers that imported it.
 A native writer takes `native` first, then waits for `fill` (an agent lets go
 within its poll interval).
 
+**In step (0.3).** A native writer that also writes the flow's host grains
+publishes grain `i` in its copy no later than it commits the host grain `i`
+(for a writer whose frames are in RAM, e.g. a capture card: upload, then commit
+the host grain). A reader can therefore wait for a native copy exactly as it
+would wait for the host grain. A copy filled by an agent is a cache: it is
+published only after the host grain plus the upload, and later still when many
+copies are filled at once.
+
 ## 5. Reading
 
 1. Take `demand` (shared). Keep it on the file that is there: if `demand` was
@@ -108,6 +116,12 @@ within its poll interval).
    - `> i` and not `UINT64_MAX`: too late; else wait on `seq` (futex) and look again.
 4. After the GPU work that read the slot has completed: valid only if
    `slots[i % n].index == i` and `generation == g` still.
+5. Whether to wait (0.3): a reader probes `native` (held: the writer's own copy,
+   in step with its host grains). It may wait for a native copy as for the host
+   grain. A reader with no slack (it reads the grain just committed, e.g. a
+   mixer at a read offset of one grain) does not wait for an agent's copy: it
+   uses it when it is there and reads the host grain otherwise. Readers with
+   slack (a larger offset, a recorder) may wait for either.
 
 ## 6. Ring depth and host demand (0.2)
 

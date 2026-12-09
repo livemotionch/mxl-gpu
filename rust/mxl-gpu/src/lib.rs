@@ -106,6 +106,8 @@ struct Fns {
     reader_get_head: unsafe extern "C" fn(P, *mut u64) -> c_int,
     release_reader: unsafe extern "C" fn(P),
     reader_want_host: unsafe extern "C" fn(P, bool) -> c_int,
+    /// 0.3; absent in older libraries (then every copy counts as an agent's).
+    reader_is_native: Option<unsafe extern "C" fn(P, *mut bool) -> c_int>,
     writer_wanted_slots: unsafe extern "C" fn(P, *mut u32) -> c_int,
     wanted_slots: unsafe extern "C" fn(*const c_char, *const c_char, *const u8, *mut u32) -> c_int,
     create_host_demand_ex: unsafe extern "C" fn(P, *const c_char, *const c_char, *mut P) -> c_int,
@@ -158,6 +160,8 @@ impl Api {
             reader_get_head: sym!("mxlGpuReaderGetHead"),
             release_reader: sym!("mxlGpuReleaseReader"),
             reader_want_host: sym!("mxlGpuReaderWantHost"),
+            // SAFETY: the type matches the declaration in gpu.h.
+            reader_is_native: unsafe { lib.get::<unsafe extern "C" fn(P, *mut bool) -> c_int>(b"mxlGpuReaderIsNative\0") }.ok().map(|f| *f),
             writer_wanted_slots: sym!("mxlGpuWriterWantedSlots"),
             wanted_slots: sym!("mxlGpuWantedSlots"),
             create_host_demand_ex: sym!("mxlGpuCreateHostDemandEx"),
@@ -299,6 +303,18 @@ impl Reader {
     pub fn want_host(&self, want: bool) -> Result<(), Status> {
         // SAFETY: plain call.
         Status::from(unsafe { (self.api.fns.reader_want_host)(self.raw, want) })
+    }
+
+    /// Whether the copy is filled by the flow's own writer (0.3; see gpu.h): it is
+    /// then ready no later than the host grain and worth waiting for. An agent's
+    /// copy lags the host grain; a reader with no slack should not wait for it.
+    /// False with a library older than 0.3.
+    pub fn is_native(&self) -> bool {
+        let Some(f) = self.api.fns.reader_is_native else { return false };
+        let mut n = false;
+        // SAFETY: valid pointer.
+        let rc = unsafe { f(self.raw, &mut n) };
+        rc == 0 && n
     }
 
     pub fn head(&self) -> Result<u64, Status> {

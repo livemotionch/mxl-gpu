@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <mutex>
+#include <unordered_map>
 
 using namespace mxlgpu;
 
@@ -29,7 +30,15 @@ using namespace mxlgpu;
     X(cuMemMap)                         \
     X(cuMemUnmap)                       \
     X(cuMemSetAccess)                   \
-    X(cuMemGetAllocationGranularity)
+    X(cuMemGetAllocationGranularity)    \
+    X(cuDevicePrimaryCtxSetFlags)       \
+    X(cuDeviceGetAttribute)             \
+    X(cuMemHostRegister)                \
+    X(cuMemHostUnregister)              \
+    X(cuStreamCreate)                   \
+    X(cuStreamDestroy)                  \
+    X(cuStreamSynchronize)              \
+    X(cuMemcpyHtoDAsync)
 
 namespace
 {
@@ -76,6 +85,12 @@ namespace
         }
         CUdevice dev{};
         CUcontext ctx{};
+        if (cu().cuDeviceGet_(&dev, ordinal) == CUDA_SUCCESS)
+        {
+            // Block on GPU work instead of spinning (only takes effect before the
+            // primary context exists; fails harmlessly afterwards).
+            cu().cuDevicePrimaryCtxSetFlags_(dev, CU_CTX_SCHED_BLOCKING_SYNC);
+        }
         return cu().cuDeviceGet_(&dev, ordinal) == CUDA_SUCCESS && cu().cuDevicePrimaryCtxRetain_(&ctx, dev) == CUDA_SUCCESS &&
                cu().cuCtxSetCurrent_(ctx) == CUDA_SUCCESS;
     }
@@ -265,4 +280,98 @@ extern "C" void mxlGpuCudaFree(mxlGpuCudaMemory m)
         cu().cuMemRelease_(m->handle);
     }
     delete m;
+}
+
+struct mxlGpuCudaUploader_t
+{
+    int ordinal = 0;
+    CUstream stream = nullptr;
+    unsigned registerFlags = 0;
+    std::unordered_map<uintptr_t, std::pair<size_t, bool>> ranges; // page base -> size, registered
+};
+
+extern "C" mxlGpuStatus mxlGpuCudaCreateUploader(int ordinal, mxlGpuCudaUploader* uploader)
+{
+    if (!uploader)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    if (!cu().ok || !bindDevice(ordinal))
+    {
+        return MXL_GPU_ERR_NO_CUDA;
+    }
+    auto* u = new mxlGpuCudaUploader_t;
+    u->ordinal = ordinal;
+    CUdevice dev{};
+    int ro = 0;
+    if (cu().cuDeviceGet_(&dev, ordinal) == CUDA_SUCCESS)
+    {
+        cu().cuDeviceGetAttribute_(&ro, CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED, dev);
+    }
+    // Read-only: the MXL tmpfs mapping of a host grain may be read-only.
+    u->registerFlags = ro ? CU_MEMHOSTREGISTER_READ_ONLY : 0;
+    if (cu().cuStreamCreate_(&u->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
+    {
+        delete u;
+        return MXL_GPU_ERR_NO_CUDA;
+    }
+    *uploader = u;
+    return MXL_GPU_OK;
+}
+
+extern "C" mxlGpuStatus mxlGpuCudaUpload(mxlGpuCudaUploader u, uint64_t devicePtr, void const* src, uint64_t size)
+{
+    if (!u || !src || !devicePtr)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    if (size == 0)
+    {
+        return MXL_GPU_OK;
+    }
+    if (!bindDevice(u->ordinal))
+    {
+        return MXL_GPU_ERR_NO_CUDA;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(src) & ~uintptr_t{4095};
+    size_t len = (reinterpret_cast<uintptr_t>(src) + size + 4095 - base) & ~size_t{4095};
+    auto it = u->ranges.find(base);
+    if (it == u->ranges.end() || it->second.first < len)
+    {
+        if (it != u->ranges.end() && it->second.second)
+        {
+            cu().cuMemHostUnregister_(reinterpret_cast<void*>(base));
+        }
+        bool ok = cu().cuMemHostRegister_(reinterpret_cast<void*>(base), len, u->registerFlags) == CUDA_SUCCESS;
+        u->ranges[base] = {len, ok}; // not registered: copied pageable from now on
+    }
+    if (cu().cuMemcpyHtoDAsync_(devicePtr, src, size, u->stream) != CUDA_SUCCESS || cu().cuStreamSynchronize_(u->stream) != CUDA_SUCCESS)
+    {
+        return MXL_GPU_ERR_SYSTEM;
+    }
+    return MXL_GPU_OK;
+}
+
+extern "C" void mxlGpuCudaReleaseUploader(mxlGpuCudaUploader u)
+{
+    if (!u)
+    {
+        return;
+    }
+    if (cu().ok && bindDevice(u->ordinal))
+    {
+        if (u->stream)
+        {
+            cu().cuStreamSynchronize_(u->stream);
+            cu().cuStreamDestroy_(u->stream);
+        }
+        for (auto& [base, r] : u->ranges)
+        {
+            if (r.second)
+            {
+                cu().cuMemHostUnregister_(reinterpret_cast<void*>(base));
+            }
+        }
+    }
+    delete u;
 }
