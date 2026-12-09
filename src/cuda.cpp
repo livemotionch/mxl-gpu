@@ -7,7 +7,9 @@
 #include <dlfcn.h>
 
 #include <mutex>
-#include <unordered_map>
+#include <algorithm>
+#include <iterator>
+#include <map>
 
 using namespace mxlgpu;
 
@@ -287,7 +289,34 @@ struct mxlGpuCudaUploader_t
     int ordinal = 0;
     CUstream stream = nullptr;
     unsigned registerFlags = 0;
-    std::unordered_map<uintptr_t, std::pair<size_t, bool>> ranges; // page base -> size, registered
+    std::map<uintptr_t, uintptr_t> ranges; // registered page ranges: begin -> end (disjoint)
+
+    bool overlaps(uintptr_t b, uintptr_t e) const
+    {
+        auto it = ranges.upper_bound(b);
+        if (it != ranges.begin() && std::prev(it)->second > b)
+        {
+            return true;
+        }
+        return it != ranges.end() && it->first < e;
+    }
+
+    // Registers the pages of [p, p + size) unless any of them is registered already.
+    bool add(void const* p, uint64_t size)
+    {
+        uintptr_t b = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
+        uintptr_t e = (reinterpret_cast<uintptr_t>(p) + size + 4095) & ~uintptr_t{4095};
+        if (overlaps(b, e))
+        {
+            return false;
+        }
+        if (cu().cuMemHostRegister_(reinterpret_cast<void*>(b), e - b, registerFlags) != CUDA_SUCCESS)
+        {
+            return false;
+        }
+        ranges[b] = e;
+        return true;
+    }
 };
 
 extern "C" mxlGpuStatus mxlGpuCudaCreateUploader(int ordinal, mxlGpuCudaUploader* uploader)
@@ -319,6 +348,26 @@ extern "C" mxlGpuStatus mxlGpuCudaCreateUploader(int ordinal, mxlGpuCudaUploader
     return MXL_GPU_OK;
 }
 
+extern "C" mxlGpuStatus mxlGpuCudaRegisterHost(mxlGpuCudaUploader u, void const* src, uint64_t size)
+{
+    if (!u || !src || size == 0)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    if (!bindDevice(u->ordinal))
+    {
+        return MXL_GPU_ERR_NO_CUDA;
+    }
+    uintptr_t b = reinterpret_cast<uintptr_t>(src) & ~uintptr_t{4095};
+    uintptr_t e = (reinterpret_cast<uintptr_t>(src) + size + 4095) & ~uintptr_t{4095};
+    auto it = u->ranges.upper_bound(b);
+    if (it != u->ranges.begin() && std::prev(it)->first <= b && std::prev(it)->second >= e)
+    {
+        return MXL_GPU_OK; // registered already
+    }
+    return u->add(src, size) ? MXL_GPU_OK : MXL_GPU_ERR_SYSTEM;
+}
+
 extern "C" mxlGpuStatus mxlGpuCudaUpload(mxlGpuCudaUploader u, uint64_t devicePtr, void const* src, uint64_t size)
 {
     if (!u || !src || !devicePtr)
@@ -333,23 +382,39 @@ extern "C" mxlGpuStatus mxlGpuCudaUpload(mxlGpuCudaUploader u, uint64_t devicePt
     {
         return MXL_GPU_ERR_NO_CUDA;
     }
-    uintptr_t base = reinterpret_cast<uintptr_t>(src) & ~uintptr_t{4095};
-    size_t len = (reinterpret_cast<uintptr_t>(src) + size + 4095 - base) & ~size_t{4095};
-    auto it = u->ranges.find(base);
-    if (it == u->ranges.end() || it->second.first < len)
+    uintptr_t b = reinterpret_cast<uintptr_t>(src), e = b + size;
+    u->add(src, size); // only when none of its pages is registered yet
+    // A copy must not straddle registered and unregistered memory: split it at
+    // the registered ranges' edges.
+    uintptr_t at = b;
+    auto it = u->ranges.upper_bound(b);
+    if (it != u->ranges.begin())
     {
-        if (it != u->ranges.end() && it->second.second)
+        --it;
+    }
+    while (at < e)
+    {
+        while (it != u->ranges.end() && it->second <= at)
         {
-            cu().cuMemHostUnregister_(reinterpret_cast<void*>(base));
+            ++it;
         }
-        bool ok = cu().cuMemHostRegister_(reinterpret_cast<void*>(base), len, u->registerFlags) == CUDA_SUCCESS;
-        u->ranges[base] = {len, ok}; // not registered: copied pageable from now on
+        uintptr_t to;
+        if (it != u->ranges.end() && it->first <= at)
+        {
+            to = std::min<uintptr_t>(e, it->second); // inside a registered range
+        }
+        else
+        {
+            to = it != u->ranges.end() ? std::min<uintptr_t>(e, it->first) : e; // up to the next one
+        }
+        if (cu().cuMemcpyHtoDAsync_(devicePtr + (at - b), reinterpret_cast<void const*>(at), to - at, u->stream) != CUDA_SUCCESS)
+        {
+            cu().cuStreamSynchronize_(u->stream);
+            return MXL_GPU_ERR_SYSTEM;
+        }
+        at = to;
     }
-    if (cu().cuMemcpyHtoDAsync_(devicePtr, src, size, u->stream) != CUDA_SUCCESS || cu().cuStreamSynchronize_(u->stream) != CUDA_SUCCESS)
-    {
-        return MXL_GPU_ERR_SYSTEM;
-    }
-    return MXL_GPU_OK;
+    return cu().cuStreamSynchronize_(u->stream) == CUDA_SUCCESS ? MXL_GPU_OK : MXL_GPU_ERR_SYSTEM;
 }
 
 extern "C" void mxlGpuCudaReleaseUploader(mxlGpuCudaUploader u)
@@ -365,12 +430,9 @@ extern "C" void mxlGpuCudaReleaseUploader(mxlGpuCudaUploader u)
             cu().cuStreamSynchronize_(u->stream);
             cu().cuStreamDestroy_(u->stream);
         }
-        for (auto& [base, r] : u->ranges)
+        for (auto& [b, e] : u->ranges)
         {
-            if (r.second)
-            {
-                cu().cuMemHostUnregister_(reinterpret_cast<void*>(base));
-            }
+            cu().cuMemHostUnregister_(reinterpret_cast<void*>(b));
         }
     }
     delete u;

@@ -35,6 +35,7 @@
     X(cuMemHostUnregister)              \
     X(cuMemcpyHtoDAsync)                \
     X(cuMemcpyDtoHAsync)                \
+    X(cuMemcpyDtoH)                     \
     X(cuMemcpyDtoDAsync)                \
     X(cuMemsetD32Async)                 \
     X(cuMemCreate)                      \

@@ -252,6 +252,13 @@ extern "C"
      */
     typedef struct mxlGpuCudaUploader_t* mxlGpuCudaUploader;
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaCreateUploader(int ordinal, mxlGpuCudaUploader* uploader);
+    /**
+     * Registers a host range once (e.g. a whole grain, before uploading it in
+     * slices). Optional: an upload registers its own range when none of its pages
+     * is registered yet; a range that shares a page with a registered one is copied
+     * pageable (slower). Register whole grains when uploading in parts.
+     */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaRegisterHost(mxlGpuCudaUploader uploader, void const* src, uint64_t size);
     /** Copies `size` bytes from `src` (RAM) to `devicePtr` and waits until they are on the GPU. */
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuCudaUpload(mxlGpuCudaUploader uploader, uint64_t devicePtr, void const* src, uint64_t size);
     /** Unregisters every range and destroys the stream. */

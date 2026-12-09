@@ -243,6 +243,10 @@ namespace
             }
             if (mxlFlowWriterOpenGrain(w, i, &gi, &p) == MXL_STATUS_OK)
             {
+                if (gw)
+                {
+                    mxlGpuCudaRegisterHost(up, p, gi.grainSize); // once per grain buffer; uploaded in chunks below
+                }
                 uint32_t total = gi.totalSlices;
                 uint64_t slice = gi.grainSize / total;
                 uint32_t* words = reinterpret_cast<uint32_t*>(p);
@@ -257,10 +261,21 @@ namespace
                     {
                         uint64_t lo = from * slice, hi = last ? gi.grainSize : to * slice;
                         uint64_t u0 = mxlgpu::taiNow();
-                        mxlGpuCudaUpload(up, base + slotOff + lo, p + lo, hi - lo);
+                        if (mxlGpuStatus us = mxlGpuCudaUpload(up, base + slotOff + lo, p + lo, hi - lo); us != MXL_GPU_OK)
+                        {
+                            emit("\"ev\":\"upload-failed\",\"index\":%llu,\"status\":\"%s\"", (unsigned long long)i, mxlGpuStatusName(us));
+                        }
                         uint64_t d = mxlgpu::taiNow() - u0;
                         upNs += d;
                         upMax = std::max(upMax, d);
+                        if (last && a.has("check") && i % 50 == 0)
+                        {
+                            cu::load();
+                            uint32_t back[4]{};
+                            CUresult cr = CU(cuMemcpyDtoH)(back, base + slotOff + 4096, sizeof(back));
+                            emit("\"ev\":\"check\",\"index\":%llu,\"cr\":%d,\"gpu\":%u,\"host\":%u,\"tag\":%u,\"slotOff\":%llu,\"base\":%llu",
+                                (unsigned long long)i, (int)cr, back[0], words[1024], tagOf(i), (unsigned long long)slotOff, (unsigned long long)base);
+                        }
                         if (last)
                         {
                             mxlGpuWriterCommitGrain(gw, i); // before the host grain: in step

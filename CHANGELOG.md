@@ -14,14 +14,17 @@ commits has its copy ready at the same time as the host grain.
 - **Protocol §4 "in step"**: a native writer that also writes host grains
   publishes the GPU grain no later than the host grain. **§5.5**: readers without
   slack don't wait for an agent's copy.
-- **Writer-side upload**: `mxlGpuCudaCreateUploader` / `mxlGpuCudaUpload` /
+- **Writer-side upload**: `mxlGpuCudaCreateUploader` / `mxlGpuCudaRegisterHost` / `mxlGpuCudaUpload` /
   `mxlGpuCudaReleaseUploader` — a stream per writer, host ranges registered once
   (read-only where supported), synchronous copy. For capture writers.
 - The CUDA helpers make the primary context block on the GPU instead of spinning
   when they create it (as the agent does since 0.1.1).
 - `mxl-gpu-test host-writer --gpu-upload ORDINAL [--slots N]`: a native writer
   that uploads each chunk as it is written and commits the GPU grain first; logs
-  `upload_ms` per frame.
+  `upload_ms` per frame (`--check`: reads a word of the slot back every 50 grains).
+  On lm-ob1-io1, 1080p50 v210 in 16 chunks: ~1.4 ms of uploads per frame spread over
+  the frame, the GPU grain published 0.2 ms (p50) after the frame ends, read at
+  offset 1 with no miss, identical to the host grain.
 - Additions only: 0.2 readers and writers keep working with 0.3.
 
 ## 0.2.0
