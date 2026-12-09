@@ -106,7 +106,7 @@ struct mxlGpuReader_t
         int tick = 0;
         while (running.load())
         {
-            if (++tick % 20 == 0)
+            if (++tick % 100 == 0)
             {
                 keepDemand();
             }
@@ -150,10 +150,8 @@ struct mxlGpuReader_t
             {
                 fetch();
             }
-            for (int k = 0; k < 5 && running.load(); ++k)
-            {
-                ::usleep(10'000);
-            }
+            // 10 ms: a new filler (a grown ring, a takeover) is imported within a frame.
+            ::usleep(10'000);
         }
     }
 };
