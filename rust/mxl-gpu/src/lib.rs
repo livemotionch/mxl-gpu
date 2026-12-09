@@ -105,6 +105,10 @@ struct Fns {
     reader_check_grain: unsafe extern "C" fn(P, u64, u64) -> c_int,
     reader_get_head: unsafe extern "C" fn(P, *mut u64) -> c_int,
     release_reader: unsafe extern "C" fn(P),
+    reader_want_host: unsafe extern "C" fn(P, bool) -> c_int,
+    writer_wanted_slots: unsafe extern "C" fn(P, *mut u32) -> c_int,
+    wanted_slots: unsafe extern "C" fn(*const c_char, *const c_char, *const u8, *mut u32) -> c_int,
+    create_host_demand_ex: unsafe extern "C" fn(P, *const c_char, *const c_char, *mut P) -> c_int,
     create_writer: unsafe extern "C" fn(*const c_char, *const c_char, *const RawWriterConfig, u64, *mut P) -> c_int,
     writer_begin: unsafe extern "C" fn(P, u64, *mut u64) -> c_int,
     writer_commit: unsafe extern "C" fn(P, u64) -> c_int,
@@ -153,6 +157,10 @@ impl Api {
             reader_check_grain: sym!("mxlGpuReaderCheckGrain"),
             reader_get_head: sym!("mxlGpuReaderGetHead"),
             release_reader: sym!("mxlGpuReleaseReader"),
+            reader_want_host: sym!("mxlGpuReaderWantHost"),
+            writer_wanted_slots: sym!("mxlGpuWriterWantedSlots"),
+            wanted_slots: sym!("mxlGpuWantedSlots"),
+            create_host_demand_ex: sym!("mxlGpuCreateHostDemandEx"),
             create_writer: sym!("mxlGpuCreateWriter"),
             writer_begin: sym!("mxlGpuWriterBeginGrain"),
             writer_commit: sym!("mxlGpuWriterCommitGrain"),
@@ -195,6 +203,15 @@ impl Api {
         // SAFETY: valid pointers.
         Status::from(unsafe { (self.fns.cuda_ordinal)(uuid.as_ptr(), &mut o) })?;
         Ok(o)
+    }
+
+    /// The largest ring readers of a copy ask for (0.2), without being its filler.
+    pub fn wanted_slots(&self, domain: &str, flow_id: &str, device_uuid: &[u8; 16]) -> Result<u32, Status> {
+        let (d, f) = (cstr(domain)?, cstr(flow_id)?);
+        let mut n = 0u32;
+        // SAFETY: valid C strings and pointers.
+        Status::from(unsafe { (self.fns.wanted_slots)(d.as_ptr(), f.as_ptr(), device_uuid.as_ptr(), &mut n) })?;
+        Ok(n)
     }
 
     pub fn cuda_uuid(&self, ordinal: i32) -> Result<[u8; 16], Status> {
@@ -278,6 +295,12 @@ impl Reader {
         Status::from(unsafe { (self.api.fns.reader_check_grain)(self.raw, generation, index) })
     }
 
+    /// Whether this reader needs the flow's host payload too (0.2; see gpu.h).
+    pub fn want_host(&self, want: bool) -> Result<(), Status> {
+        // SAFETY: plain call.
+        Status::from(unsafe { (self.api.fns.reader_want_host)(self.raw, want) })
+    }
+
     pub fn head(&self) -> Result<u64, Status> {
         let mut h = 0u64;
         // SAFETY: valid pointer.
@@ -354,6 +377,14 @@ impl Writer {
         // SAFETY: plain call.
         unsafe { (self.api.fns.writer_generation)(self.raw) }
     }
+
+    /// The largest ring readers ask for (0.2); allocate a bigger one and become the filler again when it exceeds yours.
+    pub fn wanted_slots(&self) -> u32 {
+        let mut n = 0u32;
+        // SAFETY: valid pointer.
+        unsafe { (self.api.fns.writer_wanted_slots)(self.raw, &mut n) };
+        n
+    }
 }
 
 impl Drop for Writer {
@@ -378,6 +409,14 @@ impl HostDemand {
         let f = cstr(flow_id)?;
         let mut raw: P = std::ptr::null_mut();
         Status::from((api.fns.create_host_demand)(mxl_instance, f.as_ptr(), &mut raw))?;
+        Ok(HostDemand { api: api.clone(), raw })
+    }
+
+    /// As [`HostDemand::new`], also counting GPU readers that want the host payload (0.2).
+    pub unsafe fn new_ex(api: &Api, mxl_instance: *mut c_void, domain: &str, flow_id: &str) -> Result<HostDemand, Status> {
+        let (d, f) = (cstr(domain)?, cstr(flow_id)?);
+        let mut raw: P = std::ptr::null_mut();
+        Status::from((api.fns.create_host_demand_ex)(mxl_instance, d.as_ptr(), f.as_ptr(), &mut raw))?;
         Ok(HostDemand { api: api.clone(), raw })
     }
 
@@ -488,9 +527,13 @@ mod tests {
             },
             fd,
         };
-        let r = Reader::new(&api, &dir, flow, &uuid, None).unwrap();
+        let r = Reader::new(&api, &dir, flow, &uuid, Some(r#"{"slots": 15}"#)).unwrap();
         let w = Writer::new(&api, &dir, flow, &cfg, false, 0).unwrap();
         assert!(w.has_readers());
+        assert_eq!(w.wanted_slots(), 15);
+        assert_eq!(api.wanted_slots(&dir, flow, &uuid).unwrap(), 15);
+        r.want_host(true).unwrap();
+        r.want_host(false).unwrap();
         let mut mem = Err(Status::NotReady);
         for _ in 0..200 {
             mem = r.memory();

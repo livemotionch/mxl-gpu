@@ -12,6 +12,8 @@
  *     native   a writer that produces the copy itself holds an exclusive flock (agents keep out)
  *     ring     shared state: generation, the grain index of every slot, a futex, a heartbeat
  *     sock     the filler hands out the memory as a file descriptor (SCM_RIGHTS)
+ *     want/    a reader that needs a deeper ring holds a file here with its slot count (0.2)
+ *   ${domain}/.mxl-gpu/${flowId}/host   readers that need the host payload hold a shared flock (0.2)
  *
  * The memory is a CUDA VMM allocation exported as a POSIX file descriptor
  * (MXL_GPU_HANDLE_CUDA_VMM_POSIX_FD). CUDA imports it with
@@ -44,8 +46,8 @@ extern "C"
 #endif
 
 #define MXL_GPU_VERSION_MAJOR 0
-#define MXL_GPU_VERSION_MINOR 1
-#define MXL_GPU_VERSION_PATCH 1
+#define MXL_GPU_VERSION_MINOR 2
+#define MXL_GPU_VERSION_PATCH 0
 
 /** The only handle type so far: a CUDA VMM allocation exported as a POSIX fd. */
 #define MXL_GPU_HANDLE_CUDA_VMM_POSIX_FD 1u
@@ -89,7 +91,10 @@ extern "C"
      * Ask for the GPU copy of flow `flowId` in `domain` on the GPU `deviceUuid`.
      * Takes the demand lock (so an agent fills the copy if the flow's writer does
      * not) and connects to the filler in the background: never blocks on it.
-     * `options`: JSON or NULL; {"staleMs": 100} = how old a heartbeat may be.
+     * `options`: JSON or NULL; {"staleMs": 100} = how old a heartbeat may be,
+     * {"slots": N} = the ring this reader needs (e.g. a recorder that must ride
+     * out a stall: 15 slots = 300 ms at 50 Hz). Fillers size the ring to the
+     * largest request (at most 64); growing a running copy starts a new generation.
      */
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuCreateReader(char const* domain, char const* flowId, uint8_t const deviceUuid[16], char const* options,
         mxlGpuReader* reader);
@@ -114,6 +119,14 @@ extern "C"
 
     /** The newest grain index published, or UINT64_MAX. */
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuReaderGetHead(mxlGpuReader reader, uint64_t* head);
+
+    /**
+     * Whether this reader needs the flow's host payload too (0.2): while any
+     * reader wants it, a writer that writes its host grains on demand writes
+     * them (mxlGpuHostWanted). Take it when falling back to host grains, drop it
+     * once the GPU copy serves again. Never blocks for long.
+     */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuReaderWantHost(mxlGpuReader reader, bool want);
 
     /** Drops the demand. Imports the caller made stay valid until the caller frees them. */
     MXL_GPU_EXPORT void mxlGpuReleaseReader(mxlGpuReader reader);
@@ -162,6 +175,17 @@ extern "C"
 
     MXL_GPU_EXPORT uint64_t mxlGpuWriterGeneration(mxlGpuWriter writer);
 
+    /**
+     * The largest ring readers of this copy asked for ({"slots": N}), 0 when none
+     * did (0.2). A filler whose ring is smaller allocates a bigger one and
+     * becomes the filler again with it (release, then create): readers import
+     * the new memory (one generation later).
+     */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuWriterWantedSlots(mxlGpuWriter writer, uint32_t* slots);
+
+    /** The same without being the filler (an agent deciding how big a ring to allocate). */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuWantedSlots(char const* domain, char const* flowId, uint8_t const deviceUuid[16], uint32_t* slots);
+
     /** Stops filling: readers see MXL_GPU_ERR_NOT_READY / STALE and fall back. */
     MXL_GPU_EXPORT void mxlGpuReleaseWriter(mxlGpuWriter writer);
 
@@ -176,6 +200,11 @@ extern "C"
      */
     typedef struct mxlGpuHostDemand_t* mxlGpuHostDemand;
     MXL_GPU_EXPORT mxlGpuStatus mxlGpuCreateHostDemand(void* mxlInstance, char const* flowId, mxlGpuHostDemand* demand);
+    /**
+     * As mxlGpuCreateHostDemand, and also counts GPU readers that want the host
+     * payload (mxlGpuReaderWantHost) on any GPU (0.2). `domain`: the flow's domain.
+     */
+    MXL_GPU_EXPORT mxlGpuStatus mxlGpuCreateHostDemandEx(void* mxlInstance, char const* domain, char const* flowId, mxlGpuHostDemand* demand);
     MXL_GPU_EXPORT bool mxlGpuHostWanted(mxlGpuHostDemand demand, uint64_t windowNs);
     MXL_GPU_EXPORT void mxlGpuReleaseHostDemand(mxlGpuHostDemand demand);
 

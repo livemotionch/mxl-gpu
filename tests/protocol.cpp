@@ -2,7 +2,10 @@
 // Protocol tests without a GPU: a memfd stands in for the VRAM allocation.
 #include "mxl-gpu/gpu.h"
 
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -253,11 +256,80 @@ static void staleAndGpu()
     (void)!std::system(("rm -rf " + d).c_str());
 }
 
+static bool lockHeld(std::string const& path)
+{
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0)
+    {
+        return false;
+    }
+    bool free = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+    ::close(fd);
+    return !free;
+}
+
+static void wantsAndHost()
+{
+    std::string d = domain();
+    int mfd = memory(3);
+    auto cfg = config(mfd, 0);
+    mxlGpuWriter w = nullptr;
+    EQ(mxlGpuCreateWriter(d.c_str(), FLOW, &cfg, 0, &w), MXL_GPU_OK);
+    ::close(mfd);
+    uint32_t slots = 99;
+    EQ(mxlGpuWriterWantedSlots(w, &slots), MXL_GPU_OK);
+    EQ(slots, 0u);
+    mxlGpuReader plain = nullptr, recorder = nullptr, deep = nullptr;
+    EQ(mxlGpuCreateReader(d.c_str(), FLOW, UUID, nullptr, &plain), MXL_GPU_OK);
+    EQ(mxlGpuCreateReader(d.c_str(), FLOW, UUID, "{\"slots\": 15}", &recorder), MXL_GPU_OK);
+    EQ(mxlGpuWriterWantedSlots(w, &slots), MXL_GPU_OK);
+    EQ(slots, 15u);
+    EQ(mxlGpuCreateReader(d.c_str(), FLOW, UUID, "{\"slots\": 500}", &deep), MXL_GPU_OK); // capped
+    EQ(mxlGpuWriterWantedSlots(w, &slots), MXL_GPU_OK);
+    EQ(slots, 64u);
+    mxlGpuReleaseReader(deep);
+    EQ(mxlGpuWantedSlots(d.c_str(), FLOW, UUID, &slots), MXL_GPU_OK);
+    EQ(slots, 15u);
+    EQ(mxlGpuWantedSlots(d.c_str(), FLOW, OTHER, &slots), MXL_GPU_OK); // another GPU's copy
+    EQ(slots, 0u);
+
+    // A reader that dies without releasing: its request no longer counts.
+    pid_t pid = ::fork();
+    if (pid == 0)
+    {
+        mxlGpuReader r = nullptr;
+        mxlGpuCreateReader(d.c_str(), FLOW, UUID, "{\"slots\": 40}", &r);
+        ::_exit(0);
+    }
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    EQ(mxlGpuWriterWantedSlots(w, &slots), MXL_GPU_OK);
+    EQ(slots, 15u);
+
+    // Host payload wanted by a GPU reader: the lock next to the copies.
+    std::string host = d + "/.mxl-gpu/" + FLOW + "/host";
+    CHECK(!lockHeld(host));
+    EQ(mxlGpuReaderWantHost(plain, true), MXL_GPU_OK);
+    EQ(mxlGpuReaderWantHost(plain, true), MXL_GPU_OK); // idempotent
+    CHECK(lockHeld(host));
+    EQ(mxlGpuReaderWantHost(recorder, true), MXL_GPU_OK);
+    EQ(mxlGpuReaderWantHost(plain, false), MXL_GPU_OK);
+    CHECK(lockHeld(host)); // the recorder still wants it
+    mxlGpuReleaseReader(recorder); // release drops it too
+    CHECK(!lockHeld(host));
+    EQ(mxlGpuWriterWantedSlots(w, &slots), MXL_GPU_OK);
+    EQ(slots, 0u);
+    mxlGpuReleaseReader(plain);
+    mxlGpuReleaseWriter(w);
+    (void)!std::system(("rm -rf " + d).c_str());
+}
+
 int main()
 {
     basics();
     native();
     staleAndGpu();
+    wantsAndHost();
     if (failures)
     {
         std::fprintf(stderr, "%d failure(s)\n", failures);

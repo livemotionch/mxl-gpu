@@ -3,8 +3,8 @@
 // for soak and latency tests (tests/soak.py, tests/latency.py).
 //
 //   mxl-gpu-test host-writer --domain D --flow ID [--width 1920 --height 1080 --rate 50 --commit-batches 1]
-//   mxl-gpu-test gpu-writer  --domain D --flow ID [--gpu 0] [--host on-demand|always|never]
-//   mxl-gpu-test gpu-reader  --domain D --flow ID [--gpu 0] [--offset 1] [--hold-us 0] [--fallback on] [--verify tag|host]
+//   mxl-gpu-test gpu-writer  --domain D --flow ID [--gpu 0] [--host on-demand|always|never] [--slots 8]
+//   mxl-gpu-test gpu-reader  --domain D --flow ID [--gpu 0] [--offset 1] [--hold-us 0] [--fallback on] [--verify tag|host] [--slots N]
 //                            --verify host: compare each GPU-copy grain byte for byte with the host grain
 //                            of the same index (for writers whose content is not the test pattern)
 //   mxl-gpu-test host-reader --domain D --flow ID [--offset 1]
@@ -256,26 +256,49 @@ namespace
         mxlFlowWriterCancelGrain(w);
         uint64_t grainSize = gi.grainSize;
 
-        mxlGpuWriterConfig gcfg{};
         uint64_t base = 0;
         mxlGpuCudaMemory mem = nullptr;
-        if (mxlGpuCudaAllocate(gpu.ordinal, grainSize, static_cast<uint32_t>(a.i("slots", 8)), &gcfg, &base, &mem) != MXL_GPU_OK)
-        {
-            emit("\"ev\":\"fatal\",\"what\":\"allocate\"");
-            return 70;
-        }
-        gcfg.flags = MXL_GPU_WRITER_NATIVE;
         mxlGpuWriter gw = nullptr;
-        mxlGpuStatus s = mxlGpuCreateWriter(domain.c_str(), flow.c_str(), &gcfg, 5'000'000'000ull, &gw);
-        ::close(gcfg.fd);
-        if (s != MXL_GPU_OK)
+        uint32_t slots = 0;
+        // (Re)allocates the ring with --slots or what readers ask for, and becomes its filler.
+        auto open = [&]() -> bool {
+            if (gw)
+            {
+                mxlGpuReleaseWriter(gw);
+                gw = nullptr;
+            }
+            if (mem)
+            {
+                mxlGpuCudaFree(mem);
+                mem = nullptr;
+            }
+            uint32_t wanted = 0;
+            mxlGpuWantedSlots(domain.c_str(), flow.c_str(), gpu.uuid, &wanted);
+            slots = std::max<uint32_t>(static_cast<uint32_t>(a.i("slots", 8)), wanted);
+            mxlGpuWriterConfig gcfg{};
+            if (mxlGpuCudaAllocate(gpu.ordinal, grainSize, slots, &gcfg, &base, &mem) != MXL_GPU_OK)
+            {
+                emit("\"ev\":\"fatal\",\"what\":\"allocate\"");
+                return false;
+            }
+            gcfg.flags = MXL_GPU_WRITER_NATIVE;
+            mxlGpuStatus s = mxlGpuCreateWriter(domain.c_str(), flow.c_str(), &gcfg, 5'000'000'000ull, &gw);
+            ::close(gcfg.fd);
+            if (s != MXL_GPU_OK)
+            {
+                emit("\"ev\":\"fatal\",\"what\":\"mxlGpuCreateWriter\",\"status\":\"%s\"", mxlGpuStatusName(s));
+                return false;
+            }
+            return true;
+        };
+        if (!open())
         {
-            emit("\"ev\":\"fatal\",\"what\":\"mxlGpuCreateWriter\",\"status\":\"%s\"", mxlGpuStatusName(s));
             return 70;
         }
+        uint64_t nextWantCheck = mxlgpu::taiNow() + 500'000'000;
         mxlGpuHostDemand hd = nullptr;
-        mxlGpuCreateHostDemand(inst, flow.c_str(), &hd);
-        emit("\"ev\":\"filling\",\"generation\":%llu", (unsigned long long)mxlGpuWriterGeneration(gw));
+        mxlGpuCreateHostDemandEx(inst, domain.c_str(), flow.c_str(), &hd);
+        emit("\"ev\":\"filling\",\"generation\":%llu,\"slots\":%u", (unsigned long long)mxlGpuWriterGeneration(gw), slots);
         std::unordered_map<uint8_t*, bool> reg;
         uint64_t pub = 0, hostValid = 0, hostInvalid = 0;
         bool lastDemand = false;
@@ -283,6 +306,22 @@ namespace
         while (!g_stop)
         {
             mxlSleepUntil(mxlIndexToTimestamp(&rate, i + 1));
+            if (uint64_t t = mxlgpu::taiNow(); t >= nextWantCheck)
+            {
+                nextWantCheck = t + 500'000'000;
+                uint32_t wanted = 0;
+                mxlGpuWriterWantedSlots(gw, &wanted);
+                if (wanted > slots)
+                {
+                    uint32_t was = slots;
+                    if (!open())
+                    {
+                        return 70;
+                    }
+                    emit("\"ev\":\"grown\",\"slots\":%u,\"was\":%u,\"generation\":%llu", slots, was,
+                        (unsigned long long)mxlGpuWriterGeneration(gw));
+                }
+            }
             uint64_t off = 0;
             mxlGpuWriterBeginGrain(gw, i, &off);
             CU(cuMemsetD32Async)(base + off, tagOf(i), grainSize / 4, gpu.st);
@@ -361,7 +400,10 @@ namespace
         bool versusHost = a.s("verify", "tag") == "host";
         uint64_t hostSame = 0, hostDiff = 0, hostNone = 0;
         mxlGpuReader r = nullptr;
-        if (mxlGpuCreateReader(domain.c_str(), flow.c_str(), gpu.uuid, nullptr, &r) != MXL_GPU_OK)
+        std::string ropts = a.kv.count("slots") ? "{\"slots\": " + a.s("slots") + "}" : "";
+        bool wantHost = false;
+        int devStreak = 0;
+        if (mxlGpuCreateReader(domain.c_str(), flow.c_str(), gpu.uuid, ropts.empty() ? nullptr : ropts.c_str(), &r) != MXL_GPU_OK)
         {
             emit("\"ev\":\"fatal\",\"what\":\"mxlGpuCreateReader\"");
             return 70;
@@ -494,6 +536,18 @@ namespace
                 {
                     ++tooLate;
                 }
+            }
+            // Ask for the host payload while the GPU copy fails us; let go after 50 good grains.
+            devStreak = ok ? devStreak + 1 : 0;
+            if (!ok && fallback && !wantHost)
+            {
+                wantHost = true;
+                mxlGpuReaderWantHost(r, true);
+            }
+            else if (wantHost && devStreak >= 50)
+            {
+                wantHost = false;
+                mxlGpuReaderWantHost(r, false);
             }
             if (!ok && fallback)
             {

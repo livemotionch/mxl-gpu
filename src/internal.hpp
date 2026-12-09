@@ -93,6 +93,17 @@ namespace mxlgpu
         return domain + "/.mxl-gpu/" + flowId + "/g-" + hex(uuid, 4);
     }
 
+    // ${domain}/.mxl-gpu/${flowId}/host: readers that need the host payload (0.2).
+    inline std::string hostLockPath(std::string const& domain, std::string const& flowId)
+    {
+        return domain + "/.mxl-gpu/" + flowId + "/host";
+    }
+
+    // The largest slot count readers ask for in `copyDir`/want/ (0 if none).
+    // A request is a file holding the count under its writer's exclusive flock;
+    // a file whose lock is free belongs to a reader that is gone and is removed.
+    uint32_t wantedSlots(std::string const& copyDir);
+
     inline bool validFlowId(char const* id)
     {
         if (!id || std::strlen(id) != 36)

@@ -12,6 +12,11 @@ using namespace mxlgpu;
 struct mxlGpuReader_t
 {
     std::string dir;
+    std::string hostPath;
+    std::string wantPath;
+    int wantFd = -1;
+    int hostFd = -1;
+    std::mutex hostMu;
     uint8_t uuid[16]{};
     uint64_t staleNs = 100'000'000;
     int demandFd = -1;
@@ -164,7 +169,35 @@ extern "C" mxlGpuStatus mxlGpuCreateReader(char const* domain, char const* flowI
     r->dir = copyDir(domain, flowId, deviceUuid);
     std::memcpy(r->uuid, deviceUuid, 16);
     r->staleNs = parseOption(options, "staleMs", 100) * 1'000'000ull;
+    r->hostPath = hostLockPath(domain, flowId);
     mkdirs(r->dir);
+    if (uint64_t slots = std::min<uint64_t>(parseOption(options, "slots", 0), MAX_SLOTS); slots > 0)
+    {
+        // Locked under a temporary name, then renamed: a filler never sees an
+        // unlocked request of a live reader.
+        mkdirs(r->dir + "/want");
+        static std::atomic<uint32_t> counter{0};
+        std::string base = r->dir + "/want/" + std::to_string(::getpid()) + "-" + std::to_string(counter.fetch_add(1));
+        int fd = ::open((base + ".tmp").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_TRUNC, 0664);
+        if (fd >= 0 && ::flock(fd, LOCK_EX) == 0)
+        {
+            std::string n = std::to_string(slots) + "\n";
+            (void)!::write(fd, n.data(), n.size());
+            if (::rename((base + ".tmp").c_str(), base.c_str()) == 0)
+            {
+                r->wantFd = fd;
+                r->wantPath = base;
+            }
+            else
+            {
+                ::close(fd);
+            }
+        }
+        else if (fd >= 0)
+        {
+            ::close(fd);
+        }
+    }
     r->demandFd = openLock(r->dir + "/demand", true);
     if (r->demandFd < 0 || ::flock(r->demandFd, LOCK_SH) != 0)
     {
@@ -296,11 +329,47 @@ extern "C" mxlGpuStatus mxlGpuReaderGetHead(mxlGpuReader r, uint64_t* head)
     return MXL_GPU_OK;
 }
 
+extern "C" mxlGpuStatus mxlGpuReaderWantHost(mxlGpuReader r, bool want)
+{
+    if (!r)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> l(r->hostMu);
+    if (want && r->hostFd < 0)
+    {
+        mkdirs(r->hostPath.substr(0, r->hostPath.rfind('/')));
+        int fd = openLock(r->hostPath, true);
+        if (fd < 0 || ::flock(fd, LOCK_SH) != 0)
+        {
+            if (fd >= 0)
+            {
+                ::close(fd);
+            }
+            return MXL_GPU_ERR_SYSTEM;
+        }
+        r->hostFd = fd;
+    }
+    else if (!want && r->hostFd >= 0)
+    {
+        ::flock(r->hostFd, LOCK_UN);
+        ::close(r->hostFd);
+        r->hostFd = -1;
+    }
+    return MXL_GPU_OK;
+}
+
 extern "C" void mxlGpuReleaseReader(mxlGpuReader r)
 {
     if (!r)
     {
         return;
+    }
+    mxlGpuReaderWantHost(r, false);
+    if (r->wantFd >= 0)
+    {
+        ::unlink(r->wantPath.c_str());
+        ::close(r->wantFd);
     }
     r->running = false;
     if (r->worker.joinable())

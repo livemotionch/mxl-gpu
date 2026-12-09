@@ -41,6 +41,11 @@ ${domain}/.mxl-gpu/${flowId}/g-${uuid8}/
   a core reader reads it (`mxlGpuHostWanted`: core MXL's `lastReadTime`); otherwise it
   commits the host grain marked `MXL_GRAIN_FLAG_INVALID`. A core reader that starts
   reading gets valid grains after one invalid one.
+- **GPU-only sources** (0.2): a writer that decodes on the GPU writes only its GPU
+  copy and its host grains on demand: while core readers read them, or while a GPU
+  reader that fell back asks for them (`mxlGpuReaderWantHost`). A reader that cannot
+  fall back to RAM history (a recorder) asks for a deeper ring (`{"slots": N}`);
+  fillers size the ring to the largest request.
 - **No NMOS**: one sender per flow as before; where the copy is read is the reader's
   own business.
 
@@ -68,7 +73,7 @@ Run the agent (all GPUs, every domain below the MXL root):
 
 ```sh
 docker run -d --runtime nvidia --gpus all --user 1000:1000 -v /Volumes/mxl:/Volumes/mxl \
-  ghcr.io/livemotionch/mxl-gpu-agent:0.1.1
+  ghcr.io/livemotionch/mxl-gpu-agent:0.2.0
 ```
 
 Options: `--root DIR` (default `/Volumes/mxl`, `$MXL_GPU_AGENT_ROOT`) or `--domain DIR …`,

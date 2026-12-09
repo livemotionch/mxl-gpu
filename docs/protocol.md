@@ -1,4 +1,4 @@
-# mxl-gpu protocol, version 1
+# mxl-gpu protocol, version 1 (library 0.2)
 
 Everything a second implementation needs. libmxl-gpu is the reference.
 
@@ -21,6 +21,13 @@ group or a user, as for MXL). Nothing is written inside core MXL's
 | `native` | a writer of `F` that produces the copy itself | holds `flock(LOCK_EX)`; agents do not fill while it is held and stop filling when it appears |
 | `ring` | the filler writes, readers read | shared state (§2) |
 | `sock` | the filler listens | hands out the memory (§3) |
+| `want/<id>` | a reader that needs a deeper ring (0.2) | holds `flock(LOCK_EX)` on a file containing its slot count (decimal, ≤ 64) |
+
+And per flow, next to the copies:
+
+| File | Who | Meaning |
+|---|---|---|
+| `D/.mxl-gpu/F/host` | GPU readers that need the host payload (0.2) | hold `flock(LOCK_SH)`; a writer that writes host grains on demand writes them while it is held (besides core MXL's `lastReadTime`) |
 
 Probing a lock (e.g. "are there readers?") is `flock(LOCK_EX|LOCK_NB)` on an
 `O_RDONLY` fd, dropped at once.
@@ -102,7 +109,25 @@ within its poll interval).
 4. After the GPU work that read the slot has completed: valid only if
    `slots[i % n].index == i` and `generation == g` still.
 
-## 6. Cleaning up
+## 6. Ring depth and host demand (0.2)
+
+**Ring depth.** A reader that must ride out stalls (a recorder) asks for `N`
+slots: it creates `want/<id>.tmp`, takes `LOCK_EX`, writes `N`, renames it to
+`want/<id>` (so a filler never sees an unlocked request of a live reader), and
+keeps the lock while it reads; it removes the file when it is done. A filler
+reads every `want/<id>` whose lock is held (a file whose lock is free belongs to
+a reader that is gone: remove it) and uses at least the largest `N`. A filler
+whose ring is smaller allocates a bigger one and takes over again with it (§4: a
+new generation; readers import again). Fillers check at least every second.
+
+**Host demand.** A writer may write its host grains only on demand and commit
+the others with `MXL_GRAIN_FLAG_INVALID` (they still carry index and timing). It
+writes them while core MXL readers read the flow (`lastReadTime` within a
+window) or while any process holds `D/.mxl-gpu/F/host` shared — a GPU reader
+takes it when it falls back to host grains and drops it once its copy serves
+it again. A writer probes it with `LOCK_EX|LOCK_NB` on its own fd.
+
+## 7. Cleaning up
 
 An agent may remove `g-*/` (its five files) once the flow `D/F.mxl-flow` has been
 gone for a while (default 60 s) and none of `demand`, `fill`, `native` is held;

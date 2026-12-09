@@ -34,7 +34,7 @@
 #include <vector>
 
 #ifndef MXL_GPU_AGENT_VERSION
-#   define MXL_GPU_AGENT_VERSION "0.1.1"
+#   define MXL_GPU_AGENT_VERSION "0.2.0"
 #endif
 
 namespace
@@ -183,10 +183,14 @@ namespace
         }
         uint64_t grainSize = gi.grainSize;
 
+        // The ring: --slots, or deeper when a reader asks for more ({"slots": N}).
+        uint32_t wanted = 0;
+        mxlGpuWantedSlots(j.domain.c_str(), j.flow.c_str(), j.gpu->uuid, &wanted);
+        uint32_t slots = std::max(o.slots, wanted);
         mxlGpuWriterConfig cfg{};
         uint64_t base = 0;
         mxlGpuCudaMemory mem = nullptr;
-        mxlGpuStatus s = mxlGpuCudaAllocate(j.gpu->ordinal, grainSize, o.slots, &cfg, &base, &mem);
+        mxlGpuStatus s = mxlGpuCudaAllocate(j.gpu->ordinal, grainSize, slots, &cfg, &base, &mem);
         if (s != MXL_GPU_OK)
         {
             mxlReleaseFlowReader(inst, r);
@@ -208,9 +212,11 @@ namespace
         void* staging = nullptr;
         CU(cuMemAllocHost)(&staging, grainSize);
         j.mode = upload;
-        emit("\"ev\":\"copy-start\",\"domain\":\"%s\",\"flow\":\"%s\",\"gpu\":\"%s\",\"generation\":%llu,\"grain_bytes\":%llu,\"vram_bytes\":%llu",
-            j.domain.c_str(), j.flow.c_str(), j.gpu->uuid8.c_str(), (unsigned long long)j.generation.load(), (unsigned long long)grainSize,
+        emit("\"ev\":\"copy-start\",\"domain\":\"%s\",\"flow\":\"%s\",\"gpu\":\"%s\",\"generation\":%llu,\"grain_bytes\":%llu,\"slots\":%u,"
+             "\"vram_bytes\":%llu",
+            j.domain.c_str(), j.flow.c_str(), j.gpu->uuid8.c_str(), (unsigned long long)j.generation.load(), (unsigned long long)grainSize, slots,
             (unsigned long long)cfg.allocSize);
+        uint64_t nextWantCheck = mxlgpu::taiNow() + 500'000'000;
 
         char const* why = "stopped";
         while (!j.stop && !g_stop)
@@ -332,6 +338,20 @@ namespace
                 ++i;
             }
             mxlGpuWriterHeartbeat(w);
+            // A reader that needs a deeper ring: start again with one (a new generation).
+            if (uint64_t t = mxlgpu::taiNow(); t >= nextWantCheck)
+            {
+                nextWantCheck = t + 500'000'000;
+                uint32_t now = 0;
+                mxlGpuWriterWantedSlots(w, &now);
+                if (now > slots)
+                {
+                    emit("\"ev\":\"copy-grow\",\"flow\":\"%s\",\"gpu\":\"%s\",\"slots\":%u,\"wanted\":%u", j.flow.c_str(), j.gpu->uuid8.c_str(),
+                        slots, now);
+                    why = nullptr;
+                    break;
+                }
+            }
         }
         mxlGpuReleaseWriter(w);
         CU(cuStreamSynchronize)(st);
@@ -340,7 +360,7 @@ namespace
         mxlGpuCudaFree(mem); // readers keep their imports alive
         mxlReleaseFlowReader(inst, r);
         CU(cuStreamDestroy)(st);
-        finish(why);
+        finish(why); // why == nullptr: grown, the main loop starts the copy again at once
     }
 
     std::vector<std::string> listDir(std::string const& d, bool dirsOnly)

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "internal.hpp"
 
+#include <dirent.h>
 #include <poll.h>
+
+#include <algorithm>
 
 #include <thread>
 
@@ -241,6 +244,67 @@ extern "C" mxlGpuStatus mxlGpuWriterHasReaders(mxlGpuWriter w, bool* readers)
         return MXL_GPU_ERR_INVALID_ARG;
     }
     *readers = !lockFree(w->dir + "/demand", LOCK_EX);
+    return MXL_GPU_OK;
+}
+
+uint32_t mxlgpu::wantedSlots(std::string const& copyDir)
+{
+    uint32_t best = 0;
+    std::string d = copyDir + "/want";
+    DIR* h = ::opendir(d.c_str());
+    if (!h)
+    {
+        return 0;
+    }
+    while (auto* e = ::readdir(h))
+    {
+        std::string n = e->d_name;
+        if (n == "." || n == ".." || (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0))
+        {
+            continue;
+        }
+        std::string p = d + "/" + n;
+        int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+        {
+            continue;
+        }
+        if (::flock(fd, LOCK_SH | LOCK_NB) == 0)
+        {
+            ::unlink(p.c_str()); // its reader is gone
+        }
+        else
+        {
+            char buf[32]{};
+            ssize_t k = ::read(fd, buf, sizeof(buf) - 1);
+            if (k > 0)
+            {
+                best = std::max<uint32_t>(best, static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(buf, nullptr, 10), MAX_SLOTS)));
+            }
+        }
+        ::close(fd);
+    }
+    ::closedir(h);
+    return best;
+}
+
+extern "C" mxlGpuStatus mxlGpuWriterWantedSlots(mxlGpuWriter w, uint32_t* slots)
+{
+    if (!w || !slots)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    *slots = wantedSlots(w->dir);
+    return MXL_GPU_OK;
+}
+
+extern "C" mxlGpuStatus mxlGpuWantedSlots(char const* domain, char const* flowId, uint8_t const deviceUuid[16], uint32_t* slots)
+{
+    if (!domain || !validFlowId(flowId) || !deviceUuid || !slots)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    *slots = wantedSlots(copyDir(domain, flowId, deviceUuid));
     return MXL_GPU_OK;
 }
 

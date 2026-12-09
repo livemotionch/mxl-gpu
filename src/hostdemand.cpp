@@ -62,6 +62,7 @@ struct mxlGpuHostDemand_t
 {
     void* instance = nullptr;
     void* reader = nullptr; // a core reader that never reads grains: lastReadTime only
+    int hostFd = -1;        // ${domain}/.mxl-gpu/${flowId}/host (0.2), probed
 };
 
 extern "C" mxlGpuStatus mxlGpuCreateHostDemand(void* mxlInstance, char const* flowId, mxlGpuHostDemand* demand)
@@ -79,7 +80,24 @@ extern "C" mxlGpuStatus mxlGpuCreateHostDemand(void* mxlInstance, char const* fl
     {
         return MXL_GPU_ERR_NOT_READY;
     }
-    *demand = new mxlGpuHostDemand_t{mxlInstance, r};
+    *demand = new mxlGpuHostDemand_t{mxlInstance, r, -1};
+    return MXL_GPU_OK;
+}
+
+extern "C" mxlGpuStatus mxlGpuCreateHostDemandEx(void* mxlInstance, char const* domain, char const* flowId, mxlGpuHostDemand* demand)
+{
+    if (!domain)
+    {
+        return MXL_GPU_ERR_INVALID_ARG;
+    }
+    mxlGpuStatus s = mxlGpuCreateHostDemand(mxlInstance, flowId, demand);
+    if (s != MXL_GPU_OK)
+    {
+        return s;
+    }
+    std::string p = hostLockPath(domain, flowId);
+    mkdirs(p.substr(0, p.rfind('/')));
+    (*demand)->hostFd = openLock(p, true);
     return MXL_GPU_OK;
 }
 
@@ -88,6 +106,18 @@ extern "C" bool mxlGpuHostWanted(mxlGpuHostDemand d, uint64_t windowNs)
     if (!d)
     {
         return true; // unknown: write the host payload
+    }
+    // A GPU reader that wants the host payload (it holds the lock shared).
+    if (d->hostFd >= 0)
+    {
+        if (::flock(d->hostFd, LOCK_EX | LOCK_NB) == 0)
+        {
+            ::flock(d->hostFd, LOCK_UN);
+        }
+        else
+        {
+            return true;
+        }
     }
     RuntimeInfo rt{};
     if (api().runtime(d->reader, &rt) != 0)
@@ -103,6 +133,10 @@ extern "C" void mxlGpuReleaseHostDemand(mxlGpuHostDemand d)
     if (d)
     {
         api().release(d->instance, d->reader);
+        if (d->hostFd >= 0)
+        {
+            ::close(d->hostFd);
+        }
         delete d;
     }
 }
