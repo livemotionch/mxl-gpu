@@ -19,6 +19,7 @@ copy, host grains only on demand) and readers that cannot fall back to RAM histo
 - `mxl-gpu-test`: `gpu-reader --slots N` (and wants the host payload while it falls
   back), `gpu-writer` grows its ring when readers ask for more.
 - Rust: `Reader::want_host`, `Writer::wanted_slots`, `Api::wanted_slots`, `HostDemand::new_ex`.
+- Readers look for new memory every 10 ms (was 50): a grown ring or a takeover is imported within a frame. Growing a running copy still costs its readers about 4 grains (the import); GPU-only writers should allocate what recorders ask for (16 slots) from the start.
 - Protocol document §6. Additions only: 0.1 readers and writers keep working with 0.2.
 
 ## 0.1.1
